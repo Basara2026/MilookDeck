@@ -71,6 +71,7 @@ public partial class MainWindow : Window
         statePath = Path.Combine(baseDir, "MilookDeck.state.json");
         state = AppState.Load(statePath);
         ApplyBounds();
+        InitBoundsGuard();
         ApplyAppearance();
         statusTimer.Tick += (_, _) => { statusTimer.Stop(); messageShown = false; UpdateProgramInfo(); };
 
@@ -406,13 +407,134 @@ public partial class MainWindow : Window
         WindowStartupLocation = WindowStartupLocation.Manual;
         Left = l; Top = t;
         Width = Math.Max(w, MinWidth); Height = Math.Max(h, MinHeight);
+        desiredBounds = new Rect(Left, Top, Width, Height);
     }
 
     void SaveBounds()
     {
-        var b = WindowState == WindowState.Normal ? new Rect(Left, Top, Width, Height) : RestoreBounds;
+        // スリープ復帰などで OS が勝手に変えた位置・サイズではなく、利用者が決めた位置・サイズを保存する
+        var b = desiredBounds ?? (WindowState == WindowState.Normal ? new Rect(Left, Top, Width, Height) : RestoreBounds);
         state.WinLeft = b.Left; state.WinTop = b.Top; state.WinWidth = b.Width; state.WinHeight = b.Height;
         state.Save(statePath);
+    }
+
+    // ---------- スリープ復帰・画面構成の変化で OS が変えてしまった位置・サイズを元に戻す ----------
+    // ディスプレイがOFFのままPCが復帰して再びスリープすると、Windows は「画面が無い/小さい状態」に合わせて
+    // ウィンドウを移動・縮小することがあり、ディスプレイが戻っても元には戻らない。
+    // 利用者が決めた位置・サイズ(desiredBounds)を覚えておき、復帰・画面構成の変化のあとで元に戻す。
+    static readonly double[] RestoreDelays = { 2, 3, 5, 10, 20 };   // 復帰後、ディスプレイが再認識されるまで待ちながら数回試す(秒)
+    Rect? desiredBounds;                  // 利用者が決めた位置・サイズ
+    string acceptedSig = "";              // desiredBounds を決めたときの画面構成
+    DateTime guardUntil = DateTime.MinValue;   // この時刻までは、OS による変更を利用者の操作とみなさない
+    bool userMoving;                      // 利用者がドラッグで移動・サイズ変更中
+    int restoreStep;
+    readonly DispatcherTimer restoreTimer = new();
+
+    static string ScreenSig() =>
+        $"{SystemParameters.VirtualScreenLeft},{SystemParameters.VirtualScreenTop},{SystemParameters.VirtualScreenWidth},{SystemParameters.VirtualScreenHeight},{System.Windows.Forms.Screen.AllScreens.Length}";
+
+    void InitBoundsGuard()
+    {
+        acceptedSig = ScreenSig();
+        LocationChanged += (_, _) => CaptureDesired(false);
+        SizeChanged += (_, _) => CaptureDesired(false);
+        restoreTimer.Tick += (_, _) =>
+        {
+            restoreTimer.Stop();
+            RestoreDesiredBounds();
+            restoreStep++;
+            if (restoreStep < RestoreDelays.Length)
+            {
+                restoreTimer.Interval = TimeSpan.FromSeconds(RestoreDelays[restoreStep]);
+                restoreTimer.Start();
+            }
+            else
+            {
+                acceptedSig = ScreenSig();
+                guardUntil = DateTime.MinValue;
+            }
+        };
+        Microsoft.Win32.SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+        Microsoft.Win32.SystemEvents.PowerModeChanged += OnPowerModeChanged;
+    }
+
+    void OnDisplaySettingsChanged(object? sender, EventArgs e) => Dispatcher.BeginInvoke(new Action(OnSystemChange));
+
+    void OnPowerModeChanged(object? sender, Microsoft.Win32.PowerModeChangedEventArgs e)
+    {
+        if (e.Mode == Microsoft.Win32.PowerModes.Resume) Dispatcher.BeginInvoke(new Action(OnSystemChange));
+    }
+
+    protected override void OnSourceInitialized(EventArgs e)
+    {
+        base.OnSourceInitialized(e);
+        if (System.Windows.Interop.HwndSource.FromHwnd(new System.Windows.Interop.WindowInteropHelper(this).Handle) is { } src)
+            src.AddHook(BoundsWndProc);
+        if (desiredBounds == null) CaptureDesired(true);
+    }
+
+    protected override void OnClosed(EventArgs e)
+    {
+        Microsoft.Win32.SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
+        Microsoft.Win32.SystemEvents.PowerModeChanged -= OnPowerModeChanged;
+        restoreTimer.Stop();
+        base.OnClosed(e);
+    }
+
+    IntPtr BoundsWndProc(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
+    {
+        switch (msg)
+        {
+            case 0x0231:   // WM_ENTERSIZEMOVE(利用者が移動・サイズ変更を始めた)
+                userMoving = true;
+                break;
+            case 0x0232:   // WM_EXITSIZEMOVE(終わった → これが利用者の決めた位置・サイズ)
+                userMoving = false;
+                CaptureDesired(true);
+                break;
+            case 0x007E:   // WM_DISPLAYCHANGE
+            case 0x02E0:   // WM_DPICHANGED
+                OnSystemChange();
+                break;
+            case 0x0218:   // WM_POWERBROADCAST: 復帰(PBT_APMRESUMECRITICAL / SUSPEND / AUTOMATIC)
+                var pbt = wParam.ToInt64();
+                if (pbt == 0x0006 || pbt == 0x0007 || pbt == 0x0012) OnSystemChange();
+                break;
+        }
+        return IntPtr.Zero;
+    }
+
+    /// <summary>復帰・画面構成の変化があった。しばらくの間は OS による位置・サイズの変更を記憶に取り込まず、落ち着いてから元に戻す。</summary>
+    void OnSystemChange()
+    {
+        guardUntil = DateTime.UtcNow.AddSeconds(RestoreDelays.Sum() + 5);
+        restoreStep = 0;
+        restoreTimer.Stop();
+        restoreTimer.Interval = TimeSpan.FromSeconds(RestoreDelays[0]);
+        restoreTimer.Start();
+    }
+
+    /// <summary>現在の位置・サイズを「利用者が決めたもの」として記憶する。force=false のときは、OS による変更らしいものは取り込まない。</summary>
+    void CaptureDesired(bool force)
+    {
+        if (WindowState != WindowState.Normal) return;
+        if (double.IsNaN(Left) || double.IsNaN(Top) || double.IsNaN(Width) || double.IsNaN(Height)) return;
+        if (!force && !userMoving && (DateTime.UtcNow < guardUntil || ScreenSig() != acceptedSig)) return;
+        desiredBounds = new Rect(Left, Top, Width, Height);
+        acceptedSig = ScreenSig();
+    }
+
+    void RestoreDesiredBounds()
+    {
+        if (userMoving || desiredBounds is not Rect d || WindowState != WindowState.Normal) return;
+        var screen = new Rect(SystemParameters.VirtualScreenLeft, SystemParameters.VirtualScreenTop,
+                              SystemParameters.VirtualScreenWidth, SystemParameters.VirtualScreenHeight);
+        var inter = Rect.Intersect(d, screen);
+        if (inter.IsEmpty || inter.Width < 100 || inter.Height < 50) return;   // 元の画面がまだ無い間は動かさない(戻ってきたときに再度実行される)
+        var w = Math.Max(d.Width, MinWidth);
+        var h = Math.Max(d.Height, MinHeight);
+        if (Math.Abs(Left - d.Left) < 1 && Math.Abs(Top - d.Top) < 1 && Math.Abs(Width - w) < 1 && Math.Abs(Height - h) < 1) return;
+        Left = d.Left; Top = d.Top; Width = w; Height = h;
     }
 
     protected override void OnClosing(CancelEventArgs e)
