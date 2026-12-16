@@ -3,6 +3,6 @@ namespace MilookDeck;
 public static class AppInfo
 {
     /// <summary>作成日時(JST) yyyyMMddHHmm</summary>
-    public const string Version = "202612141800";
+    public const string Version = "202612162103";
     public static string VersionText => $"MilookDeck Version {Version}";
 }
