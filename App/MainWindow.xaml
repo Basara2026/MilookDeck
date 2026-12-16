@@ -241,7 +241,7 @@
             <Grid>
                 <Grid.ColumnDefinitions>
                     <ColumnDefinition Width="Auto" SharedSizeGroup="ColTime"/>
-                    <ColumnDefinition Width="Auto" SharedSizeGroup="ColStation"/>
+                    <ColumnDefinition x:Name="StatusStationCol" Width="Auto" SharedSizeGroup="ColStation"/>
                     <ColumnDefinition Width="*"/>
                 </Grid.ColumnDefinitions>
                 <TextBlock x:Name="Status" Grid.Column="0" Grid.ColumnSpan="3" Visibility="Collapsed" TextTrimming="CharacterEllipsis"/>

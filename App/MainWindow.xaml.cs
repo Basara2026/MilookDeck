@@ -76,6 +76,9 @@ public partial class MainWindow : Window
         statusTimer.Tick += (_, _) => { statusTimer.Stop(); messageShown = false; UpdateProgramInfo(); };
 
         StationList.ItemsSource = stationRows;
+        // 一覧をスクロール・リサイズして表示される局が変わったとき、ステータス枠の局名の列を一覧と共有するかを判定し直す
+        StationList.AddHandler(ScrollViewer.ScrollChangedEvent, new ScrollChangedEventHandler((_, _) => RequestStatusColumnShareUpdate()));
+        StationList.ItemContainerGenerator.StatusChanged += (_, _) => RequestStatusColumnShareUpdate();
         TunerList.ItemsSource = tunerRows;
         TunerList.SelectionChanged += (_, _) => BuildStationRows();   // 地デジ/BS・CS で一覧を切り替える
         BuildTuners();
@@ -614,9 +617,40 @@ public partial class MainWindow : Window
         UpdateProgramInfo();
     }
 
+    /// <summary>
+    /// ステータス枠の局名の列は、一覧と同じ幅に揃える(列幅の共有)。ただし、ステータス枠の局が今の一覧に「表示されていない」とき
+    /// (別の種別の一覧を表示中、またはスクロールで画面の外にある)は共有しない。共有したままだと、
+    /// 見えていない局の名前の幅に合わせて、一覧の局名の列まで広がってしまう。
+    /// 一覧は表示されている行だけが作られる(仮想化)ので、行が作られているかどうかで「表示されている」を判定する。
+    /// </summary>
+    void UpdateStatusColumnShare()
+    {
+        string? group = null;
+        if (lastStation != null)
+        {
+            var name = DisplayName(lastStation);
+            foreach (var r in stationRows)
+            {
+                if (r.Station == name && StationList.ItemContainerGenerator.ContainerFromItem(r) != null) { group = "ColStation"; break; }
+            }
+        }
+        if (StatusStationCol.SharedSizeGroup != group) StatusStationCol.SharedSizeGroup = group;
+    }
+
+    bool shareUpdatePending;
+
+    /// <summary>レイアウト(行の作成)が終わってから、ステータス枠の列幅の共有を判定し直す。</summary>
+    void RequestStatusColumnShareUpdate()
+    {
+        if (shareUpdatePending) return;
+        shareUpdatePending = true;
+        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() => { shareUpdatePending = false; UpdateStatusColumnShare(); }));
+    }
+
     /// <summary>ステータス枠に、本ソフトで切り替えた局の現在の番組(時間・局名・番組名)を表示する。</summary>
     void UpdateProgramInfo()
     {
+        RequestStatusColumnShareUpdate();
         // 優先順: ① 5秒間のメッセージ ② 録画予定のカウントダウン ③ 切り替えた局の番組情報
         string? text = messageShown ? statusMessage : countdownText;
         Status.Visibility = text != null ? Visibility.Visible : Visibility.Collapsed;
@@ -785,6 +819,7 @@ public partial class MainWindow : Window
         scheduleReturnOffset = StationScroller()?.VerticalOffset ?? 0;   // 戻るときのために、今のスクロール位置を控える
         scheduleStation = st;
         RebuildSchedule(true);
+        RequestStatusColumnShareUpdate();
         SetStationScroll(0);   // 番組一覧は先頭(いまの番組)から表示する
     }
 
